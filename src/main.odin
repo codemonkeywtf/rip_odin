@@ -71,7 +71,7 @@ BOLT_COLLISION_Y_OFFSET :: 13.0 // for aabb: bolt hitbox starts this much higher
 BONE_SPEED :: 250.0
 MAX_ACTIVE_BONES :: 5
 BONE_WIDTH :: 4.0
-BONE_HEIGHT :: 8.0
+BONE_HEIGHT :: 12.0
 BONE_THROW_INTERVAL_MIN :: 0.5
 BONE_THROW_INTERVAL_MAX :: 1.5
 SKELETON_COLUMN_THRESHOLD :: 25.0  // x distance to consider same column for "directly above"
@@ -91,10 +91,6 @@ GameState :: enum u8 {
 	Demo,
 	Playing,
 	GameOver,
-}
-
-Tombstone :: struct {
-	position: [4]rl.Vector2,
 }
 
 // Per-tombstone for destructible pixel erosion (like Space Invaders barriers)
@@ -124,7 +120,7 @@ Bone :: struct {
 }
 
 Game :: struct {
-	tombstones:     Tombstone,
+	// tombstones:     Tombstone,
 	tombs:          [4]Tomb,  // destructible versions with per-instance images/textures
 	player:         Player,
 	skeletons:      [dynamic]Skeleton,
@@ -155,17 +151,6 @@ Game :: struct {
 	bg_tex:       rl.Texture2D,
 	skeleton_img: rl.Image,
 	font:         rl.Font,
-}
-
-init_tombstones :: proc() -> Tombstone {
-	return Tombstone{
-		position = {
-			{100, 200},
-			{270, 200},
-			{440, 200},
-			{610, 200},
-		},
-	}
 }
 
 // Initialize destructible tombstones with their own Images and Textures for pixel erosion
@@ -222,7 +207,6 @@ init_skeletons :: proc() -> [dynamic]Skeleton {
 reset_game :: proc(g: ^Game) {
 	g.player = init_player()
 	g.skeletons = init_skeletons()
-	g.tombstones = init_tombstones()
 	g.tombs = init_tombs()  // restore pristine images/textures (full reset erases damage)
 	g.score = 0
 	g.wait = 0.0
@@ -266,7 +250,6 @@ load_font :: proc(path: cstring, base_size: i32) -> rl.Font {
 
 game_init :: proc() -> Game {
 	g := Game{
-		tombstones     = init_tombstones(),
 		tombs          = init_tombs(),
 		player         = init_player(),
 		skeletons      = init_skeletons(),
@@ -565,7 +548,24 @@ update_game :: proc(g: ^Game, dt: f32) {
 			g.inactivity_timer = 0
 			return
 		}
-		// demo runs enemies in background, no player input (guarded below)
+		// demo runs enemies in background + simple auto pilot so it visibly "plays"
+		if !g.collision_player {
+			// auto fire as often as possible
+			if g.player.has_bolt {
+				g.player.has_bolt = false
+				g.player.bolt_flight_pos = g.player.position
+			}
+			// slow patrol left <-> right (time-based, no extra state)
+			t := f32(rl.GetTime())
+			phase := i32(t) % 6
+			if phase < 3 {
+				g.player.position.x = 150 + f32(phase) * 90
+			} else {
+				g.player.position.x = 420 - f32(phase-3) * 90
+			}
+			if g.player.position.x < 50 { g.player.position.x = 50 }
+			if g.player.position.x > 700 { g.player.position.x = 700 }
+		}
 	}
 
 	// Player horizontal move (only if not in collision state)
@@ -690,7 +690,6 @@ update_game :: proc(g: ^Game, dt: f32) {
 		hit_bolt := rl.CheckCollisionRecs(sk_aabb, bolt_aabb) && !g.player.has_bolt
 		hit_player := rl.CheckCollisionRecs(sk_aabb, player_aabb)
 
-		if g.state == .Playing {
 		if hit_bolt {
 			// Pixel-level check focused on the tip/leading edge of the bolt graphic
 			bolt_graphic_rect := rl.Rectangle{
@@ -738,7 +737,6 @@ update_game :: proc(g: ^Game, dt: f32) {
 			}
 		}
 
-		if g.state == .Playing {
 		if hit_player {
 			if g.level_end_reason == .None {
 				g.level_end_reason = .PlayerTouched
@@ -765,7 +763,6 @@ update_game :: proc(g: ^Game, dt: f32) {
 			}
 		}
 		i += 1
-		}
 	} // end for skels
 
 	// March movement (only if not colliding this frame)
@@ -900,30 +897,38 @@ update_game :: proc(g: ^Game, dt: f32) {
 
 	// Common life loss handler for invasions and bone hits
 	if g.collision_player && g.wait >= 3.0 && (g.level_end_reason == .PlayerTouched || g.level_end_reason == .SkeletonsAdvanced) {
-		g.player.lives -= 1
-		if g.player.lives <= 0 {
-			if g.score > g.high_score {
-				g.high_score = g.score
+		if g.state == .Playing {
+			g.player.lives -= 1
+			if g.player.lives <= 0 {
+				if g.score > g.high_score {
+					g.high_score = g.score
+				}
+				g.game_over = true
+				g.state = .GameOver
+				g.inactivity_timer = 0
+				delete(g.bones)
+				g.bones = make([dynamic]Bone, 0, 8)
+				g.player.has_bolt = false
+				g.player.bolt_flight_pos.y = -100
+				g.collision_player = false
+				g.wait = 0
+				g.level_end_reason = .None
+				g.respawn_pending = false
+			} else {
+				g.respawn_pending = true
+				g.collision_player = true
+				g.wait = 0
+				g.level_end_reason = .None
+				// DO NOT reset skels here.
+				// Skels only reset on wave clear (all killed) or full new game.
+				// bones stay until clear for respawn; flying bolt not erased
 			}
-			g.game_over = true
-			g.state = .GameOver
-			g.inactivity_timer = 0
-			delete(g.bones)
-			g.bones = make([dynamic]Bone, 0, 8)
-			g.player.has_bolt = false
-			g.player.bolt_flight_pos.y = -100
-			g.collision_player = false
-			g.wait = 0
-			g.level_end_reason = .None
-			g.respawn_pending = false
-		} else {
+		} else if g.state == .Demo {
+			// Demo "death": auto-respawn the crossbow without losing lives or ending demo
 			g.respawn_pending = true
 			g.collision_player = true
 			g.wait = 0
 			g.level_end_reason = .None
-			// DO NOT reset skels here.
-			// Skels only reset on wave clear (all killed) or full new game.
-			// bones stay until clear for respawn; flying bolt not erased
 		}
 	}
 
@@ -979,15 +984,16 @@ draw_game :: proc(g: ^Game) {
 	draw_background(g)
 	draw_score(g, {400, 770})
 
-	// high score top right
+	// high score top right (use world 770 convention so it appears at top after flip, like draw_score)
 	high_str := temp_cstring(fmt.tprintf("HIGH SCORE: %d", g.high_score))
-	rl.DrawTextEx(g.font, high_str, {550, 770}, 12, 0, rl.Color{200, 200, 200, 255})
+	high_screen_y := world_to_screen_bottom_anchor(770)
+	rl.DrawTextEx(g.font, high_str, {550, high_screen_y}, 14, 0, rl.Color{200, 200, 200, 255})
 
 	// lives top left using small unloaded crossbow sprites
 	for i in 0..<g.player.lives {
 		lives_x := 10.0 + f32(i) * 20
 		pos := rl.Vector2{lives_x, 770}
-		small_scale := 16.0
+		small_scale := f32(16)
 		anchor_screen_y := world_to_screen_bottom_anchor(pos.y)
 		draw_y := anchor_screen_y - small_scale
 		dest := rl.Rectangle{pos.x, draw_y, small_scale, small_scale}
